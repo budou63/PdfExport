@@ -219,7 +219,7 @@ Public Sub ClearWorksheetFillsForPdf(ByVal ws As Worksheet)
                     Err.Raise vbObjectError + 1204, , "データバーの塗りつぶしを除外できません: " & ws.Name
                 End If
 
-            Case xlIconSet
+            Case 6 ' xlIconSet: Excel XlFormatConditionTypeの定数値（参照環境差によるコンパイルエラー回避）
                 ' アイコンセットはセルの背景塗りつぶしではないため、既存ルールを維持する。
 
             Case Else

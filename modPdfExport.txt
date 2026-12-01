@@ -208,6 +208,7 @@ Private Sub ExportWorksheetPdfFromTempCopy( _
     Dim errorDescription As String
     Dim cleanupIssues As String
     Dim tempFolderRemains As Boolean
+    Dim pdfExportCompleted As Boolean
 
     On Error GoTo EH
     savedEnableEvents = Application.EnableEvents
@@ -256,6 +257,7 @@ Private Sub ExportWorksheetPdfFromTempCopy( _
     If Not fso.FileExists(pdfPath) Then
         Err.Raise vbObjectError + 1123, , "PDF出力後のファイルを確認できません。"
     End If
+    pdfExportCompleted = True
 
     GoTo CleanUp
 
@@ -267,6 +269,17 @@ EH:
 
 CleanUp:
     On Error Resume Next
+    ' ExportAsFixedFormatが途中で失敗すると不完全なPDFが残る場合がある。
+    ' この関数が作成した未完了ファイルだけを削除し、成功したPDFは保持する。
+    If Not pdfExportCompleted And Len(pdfPath) > 0 And Not fso Is Nothing Then
+        Err.Clear
+        If fso.FileExists(pdfPath) Then
+            fso.DeleteFile pdfPath, True
+            If Err.Number <> 0 Then
+                cleanupIssues = cleanupIssues & "・出力失敗後の不完全なPDFを削除できませんでした: " & pdfPath & vbCrLf
+            End If
+        End If
+    End If
     If Not tempWb Is Nothing Then
         Err.Clear
         tempWb.Close SaveChanges:=False

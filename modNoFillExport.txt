@@ -164,6 +164,7 @@ Public Sub ClearWorksheetFillsForPdf(ByVal ws As Worksheet)
     Dim conditions As Object
     Dim condition As Object
     Dim dataBar As Object
+    Dim negativeBarFormat As Object
     Dim colorCriteria As Object
     Dim criterion As Object
     Dim i As Long
@@ -202,10 +203,19 @@ Public Sub ClearWorksheetFillsForPdf(ByVal ws As Worksheet)
 
             Case xlDataBar
                 Set dataBar = condition
+                Set negativeBarFormat = dataBar.NegativeBarFormat
                 dataBar.BarColor.Color = whiteColor
-                dataBar.NegativeBarFormat.Color.Color = whiteColor
+                dataBar.AxisColor.Color = whiteColor
+                dataBar.BarBorder.Color.Color = whiteColor
+                negativeBarFormat.ColorType = xlDataBarColor
+                negativeBarFormat.Color.Color = whiteColor
+                negativeBarFormat.BorderColorType = xlDataBarColor
+                negativeBarFormat.BorderColor.Color = whiteColor
                 If dataBar.BarColor.Color <> whiteColor Or _
-                   dataBar.NegativeBarFormat.Color.Color <> whiteColor Then
+                   dataBar.AxisColor.Color <> whiteColor Or _
+                   dataBar.BarBorder.Color.Color <> whiteColor Or _
+                   negativeBarFormat.Color.Color <> whiteColor Or _
+                   negativeBarFormat.BorderColor.Color <> whiteColor Then
                     Err.Raise vbObjectError + 1204, , "データバーの塗りつぶしを除外できません: " & ws.Name
                 End If
 

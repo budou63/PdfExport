@@ -153,3 +153,71 @@ NextKey:
     Next key
     On Error GoTo 0
 End Sub
+
+' PDF専用: 元ブックではなく、一時コピー側の指定Worksheetだけを無塗りつぶし表示にする。
+' 条件付き書式のルール自体・数式・罫線・文字書式は維持し、背景効果だけを除外する。
+' ColorScale/DataBarには透明化プロパティがないため、白紙のPDF上で不可視となる白色へ置換する。
+Public Sub ClearWorksheetFillsForPdf(ByVal ws As Worksheet)
+    If ws Is Nothing Then Err.Raise vbObjectError + 1200, , "塗りつぶし除去対象のシートがありません。"
+
+    Dim targetRange As Range
+    Dim conditions As Object
+    Dim condition As Object
+    Dim dataBar As Object
+    Dim colorCriteria As Object
+    Dim criterion As Object
+    Dim i As Long
+    Dim j As Long
+    Dim conditionType As Long
+    Dim whiteColor As Long
+
+    whiteColor = RGB(255, 255, 255)
+    Set targetRange = ws.UsedRange
+    If Not targetRange Is Nothing Then
+        targetRange.Interior.Pattern = xlNone
+        If IsNull(targetRange.Interior.Pattern) Then
+            Err.Raise vbObjectError + 1201, , "セルの塗りつぶし解除結果を確認できません: " & ws.Name
+        End If
+        If targetRange.Interior.Pattern <> xlNone Then
+            Err.Raise vbObjectError + 1202, , "セルの塗りつぶしを解除できません: " & ws.Name
+        End If
+    End If
+
+    ' UsedRange外の全列/全行へ適用された条件付き書式も含め、対象シートの全ルールを確認する。
+    Set conditions = ws.Cells.FormatConditions
+    For i = conditions.Count To 1 Step -1
+        Set condition = conditions.Item(i)
+        conditionType = CLng(condition.Type)
+
+        Select Case conditionType
+            Case xlColorScale
+                Set colorCriteria = condition.ColorScaleCriteria
+                For j = 1 To colorCriteria.Count
+                    Set criterion = colorCriteria.Item(j)
+                    criterion.FormatColor.Color = whiteColor
+                    If criterion.FormatColor.Color <> whiteColor Then
+                        Err.Raise vbObjectError + 1203, , "カラースケールの塗りつぶしを除外できません: " & ws.Name
+                    End If
+                Next j
+
+            Case xlDataBar
+                Set dataBar = condition
+                dataBar.BarColor.Color = whiteColor
+                dataBar.NegativeBarFormat.Color.Color = whiteColor
+                If dataBar.BarColor.Color <> whiteColor Or _
+                   dataBar.NegativeBarFormat.Color.Color <> whiteColor Then
+                    Err.Raise vbObjectError + 1204, , "データバーの塗りつぶしを除外できません: " & ws.Name
+                End If
+
+            Case xlIconSet
+                ' アイコンセットはセルの背景塗りつぶしではないため、既存ルールを維持する。
+
+            Case Else
+                ' 数式/値/文字列等のルールは、塗りつぶしだけを解除し他の書式ルールを残す。
+                condition.Interior.Pattern = xlNone
+                If condition.Interior.Pattern <> xlNone Then
+                    Err.Raise vbObjectError + 1205, , "条件付き書式の塗りつぶしを解除できません: " & ws.Name
+                End If
+        End Select
+    Next i
+End Sub

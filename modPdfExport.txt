@@ -105,25 +105,28 @@ Public Sub PDF_出力実行(ByVal sheetName As String, _
     Dim fn As String
     fn = ユニークファイル名生成(outDir, baseName, ".pdf")
 
-    ' [FIX] ActiveSheetの退避（targetWb内のシートを優先）
-    Dim savedActiveSheet As Worksheet
+    ' PDF出力は、対象Workbookの全体コピーをローカル一時領域で加工して行う。
+    ' 元Workbookはアクティブ化・書換え・保存しない。
+    Dim savedActiveSheet As Object
     Dim savedActiveWorkbook As Workbook
-    Set savedActiveSheet = ActiveSheet
-    Set savedActiveWorkbook = ActiveWorkbook
+    Dim savedScreenUpdating As Boolean
+    Dim savedDisplayAlerts As Boolean
+    Dim stateSaved As Boolean
+    Dim errNum As Long
+    Dim errDesc As String
+    Dim restoreIssues As String
+
+    On Error GoTo EH
+    Set savedActiveSheet = Application.ActiveSheet
+    Set savedActiveWorkbook = Application.ActiveWorkbook
+    savedScreenUpdating = Application.ScreenUpdating
+    savedDisplayAlerts = Application.DisplayAlerts
+    stateSaved = True
 
     Application.ScreenUpdating = False
     Application.DisplayAlerts = False
-    On Error GoTo EH
 
-    ' [FIX] targetWb内のシートをアクティブ化
-    wb.Activate
-    ws.Activate
-
-    If allPages Or (IsEmpty(fromPage) And IsEmpty(toPage)) Then
-        ws.ExportAsFixedFormat Type:=xlTypePDF, Filename:=fn, _
-            Quality:=xlQualityStandard, IncludeDocProperties:=True, _
-            IgnorePrintAreas:=False, OpenAfterPublish:=False
-    Else
+    If Not allPages And Not (IsEmpty(fromPage) And IsEmpty(toPage)) Then
         If Not IsNumeric(fromPage) Or Not IsNumeric(toPage) Then
             MsgBox "ページ番号は数値で指定してください。", vbExclamation
             GoTo Q
@@ -132,31 +135,279 @@ Public Sub PDF_出力実行(ByVal sheetName As String, _
             MsgBox "ページ範囲の指定が不正です。", vbExclamation
             GoTo Q
         End If
-        ws.ExportAsFixedFormat Type:=xlTypePDF, Filename:=fn, _
-            Quality:=xlQualityStandard, IncludeDocProperties:=True, _
-            IgnorePrintAreas:=False, From:=CLng(fromPage), To:=CLng(toPage), _
-            OpenAfterPublish:=False
     End If
 
+    Call ExportWorksheetPdfFromTempCopy(wb, ws.Name, fn, fromPage, toPage, allPages)
     MsgBox "PDF出力が完了しました。" & vbCrLf & fn, vbInformation
     GoTo Q
 
 EH:
-    MsgBox "PDF出力でエラー: " & Err.Number & vbCrLf & Err.Description, vbCritical
+    errNum = Err.Number
+    errDesc = Err.Description
+    MsgBox "PDF出力でエラー: " & errNum & vbCrLf & errDesc, vbCritical
 
 Q:
-    ' [FIX] ActiveSheet/ActiveWorkbookを元に戻す（副作用の最小化）
+    ' PDF処理中に一時ブックがアクティブになった場合も元の選択へ戻す。
+    On Error Resume Next
     If Not savedActiveWorkbook Is Nothing Then
-        On Error Resume Next
+        Err.Clear
         savedActiveWorkbook.Activate
+        If Err.Number <> 0 Then restoreIssues = restoreIssues & "・元のブックを再アクティブ化できませんでした。" & vbCrLf
         If Not savedActiveSheet Is Nothing Then
+            Err.Clear
             savedActiveSheet.Activate
+            If Err.Number <> 0 Then restoreIssues = restoreIssues & "・元のシート選択を復元できませんでした。" & vbCrLf
         End If
-        On Error GoTo 0
     End If
-    Application.DisplayAlerts = True
-    Application.ScreenUpdating = True
+    If stateSaved Then
+        Err.Clear
+        Application.DisplayAlerts = savedDisplayAlerts
+        If Err.Number <> 0 Then
+            restoreIssues = restoreIssues & "・DisplayAlertsを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.DisplayAlerts <> savedDisplayAlerts Then
+            restoreIssues = restoreIssues & "・DisplayAlertsの復元値が一致しません。" & vbCrLf
+        End If
+        Err.Clear
+        Application.ScreenUpdating = savedScreenUpdating
+        If Err.Number <> 0 Then
+            restoreIssues = restoreIssues & "・ScreenUpdatingを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.ScreenUpdating <> savedScreenUpdating Then
+            restoreIssues = restoreIssues & "・ScreenUpdatingの復元値が一致しません。" & vbCrLf
+        End If
+    End If
+    On Error GoTo 0
+    If Len(restoreIssues) > 0 Then
+        MsgBox "PDF処理後の状態復元に問題があります。" & vbCrLf & restoreIssues, vbCritical
+    End If
 End Sub
+
+Private Sub ExportWorksheetPdfFromTempCopy( _
+    ByVal sourceWb As Workbook, _
+    ByVal sheetName As String, _
+    ByVal pdfPath As String, _
+    ByVal fromPage As Variant, _
+    ByVal toPage As Variant, _
+    ByVal allPages As Boolean _
+)
+    If sourceWb Is Nothing Then Err.Raise vbObjectError + 1120, , "出力対象ブックが見つかりません。"
+    If Len(pdfPath) = 0 Then Err.Raise vbObjectError + 1121, , "PDF出力先が指定されていません。"
+
+    Dim fso As Object
+    Dim tempFolder As String
+    Dim tempPath As String
+    Dim tempWb As Workbook
+    Dim tempWs As Worksheet
+    Dim sourceWasSaved As Boolean
+    Dim savedEnableEvents As Boolean
+    Dim savedScreenUpdating As Boolean
+    Dim savedDisplayAlerts As Boolean
+    Dim savedAutomationSecurity As MsoAutomationSecurity
+    Dim savedCalculation As XlCalculation
+    Dim appStateSaved As Boolean
+    Dim errorNumber As Long
+    Dim errorDescription As String
+    Dim cleanupIssues As String
+    Dim tempFolderRemains As Boolean
+
+    On Error GoTo EH
+    savedEnableEvents = Application.EnableEvents
+    savedScreenUpdating = Application.ScreenUpdating
+    savedDisplayAlerts = Application.DisplayAlerts
+    savedAutomationSecurity = Application.AutomationSecurity
+    savedCalculation = Application.Calculation
+    appStateSaved = True
+    sourceWasSaved = sourceWb.Saved
+
+    Application.EnableEvents = False
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.AutomationSecurity = msoAutomationSecurityForceDisable
+
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    tempFolder = CreatePrivatePdfTempFolder(fso)
+    tempPath = tempFolder & Chr$(92) & WorkbookCopyFileName(sourceWb.Name)
+
+    ' SaveCopyAsは開いている元ブックを変更せず、ブック全体の一時コピーを作る。
+    sourceWb.SaveCopyAs tempPath
+    If sourceWb.Saved <> sourceWasSaved Then
+        Err.Raise vbObjectError + 1122, , "一時コピー作成後に元ブックの保存状態が変化しました。"
+    End If
+
+    Set tempWb = Application.Workbooks.Open( _
+        Filename:=tempPath, UpdateLinks:=0, ReadOnly:=False, AddToMru:=False)
+    Set tempWs = tempWb.Worksheets(sheetName)
+    If tempWs.Visible <> xlSheetVisible Then tempWs.Visible = xlSheetVisible
+
+    ' 既存の印刷用復元処理とは分離し、一時Workbook上だけでセル塗りつぶしを除外する。
+    Call modNoFillExport.ClearWorksheetFillsForPdf(tempWs)
+
+    tempWb.Activate
+    tempWs.Activate
+    If allPages Or (IsEmpty(fromPage) And IsEmpty(toPage)) Then
+        tempWs.ExportAsFixedFormat Type:=xlTypePDF, Filename:=pdfPath, _
+            Quality:=xlQualityStandard, IncludeDocProperties:=True, _
+            IgnorePrintAreas:=False, OpenAfterPublish:=False
+    Else
+        tempWs.ExportAsFixedFormat Type:=xlTypePDF, Filename:=pdfPath, _
+            Quality:=xlQualityStandard, IncludeDocProperties:=True, _
+            IgnorePrintAreas:=False, From:=CLng(fromPage), To:=CLng(toPage), _
+            OpenAfterPublish:=False
+    End If
+    If Not fso.FileExists(pdfPath) Then
+        Err.Raise vbObjectError + 1123, , "PDF出力後のファイルを確認できません。"
+    End If
+
+    GoTo CleanUp
+
+EH:
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+    Err.Clear
+    Resume CleanUp
+
+CleanUp:
+    On Error Resume Next
+    If Not tempWb Is Nothing Then
+        Err.Clear
+        tempWb.Close SaveChanges:=False
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・一時ブックを閉じられませんでした: " & Err.Description & vbCrLf
+        Else
+            Set tempWb = Nothing
+        End If
+    End If
+
+    If Len(tempFolder) > 0 And Not fso Is Nothing Then
+        If fso.FolderExists(tempFolder) Then
+            Err.Clear
+            fso.DeleteFolder tempFolder, True
+            If Err.Number <> 0 Then
+                cleanupIssues = cleanupIssues & "・一時ファイルを削除できませんでした: " & tempFolder & vbCrLf
+            End If
+        End If
+        tempFolderRemains = fso.FolderExists(tempFolder)
+    End If
+
+    If Not sourceWb Is Nothing Then
+        Err.Clear
+        If sourceWb.Saved <> sourceWasSaved Then
+            If errorNumber = 0 Then
+                errorNumber = vbObjectError + 1125
+                errorDescription = "PDF処理後に元ブックの保存状態が変化しました。"
+            Else
+                errorDescription = errorDescription & vbCrLf & "元ブックの保存状態も変化しました。"
+            End If
+        End If
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・元ブックの保存状態を再確認できませんでした。" & vbCrLf
+        End If
+    End If
+
+    If appStateSaved Then
+        Err.Clear
+        Application.AutomationSecurity = savedAutomationSecurity
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・AutomationSecurityを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.AutomationSecurity <> savedAutomationSecurity Then
+            cleanupIssues = cleanupIssues & "・AutomationSecurityの復元値が一致しません。" & vbCrLf
+        End If
+        Err.Clear
+        Application.EnableEvents = savedEnableEvents
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・EnableEventsを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.EnableEvents <> savedEnableEvents Then
+            cleanupIssues = cleanupIssues & "・EnableEventsの復元値が一致しません。" & vbCrLf
+        End If
+        Err.Clear
+        Application.DisplayAlerts = savedDisplayAlerts
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・DisplayAlertsを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.DisplayAlerts <> savedDisplayAlerts Then
+            cleanupIssues = cleanupIssues & "・DisplayAlertsの復元値が一致しません。" & vbCrLf
+        End If
+        Err.Clear
+        Application.Calculation = savedCalculation
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・Calculationを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.Calculation <> savedCalculation Then
+            cleanupIssues = cleanupIssues & "・Calculationの復元値が一致しません。" & vbCrLf
+        End If
+        Err.Clear
+        Application.ScreenUpdating = savedScreenUpdating
+        If Err.Number <> 0 Then
+            cleanupIssues = cleanupIssues & "・ScreenUpdatingを復元できませんでした: " & Err.Description & vbCrLf
+        ElseIf Application.ScreenUpdating <> savedScreenUpdating Then
+            cleanupIssues = cleanupIssues & "・ScreenUpdatingの復元値が一致しません。" & vbCrLf
+        End If
+    End If
+    On Error GoTo 0
+
+    If errorNumber <> 0 Then
+        If Len(cleanupIssues) > 0 Then errorDescription = errorDescription & vbCrLf & "【後処理の警告】" & vbCrLf & cleanupIssues
+        If tempFolderRemains Then errorDescription = errorDescription & "一時データの残存場所: " & tempFolder
+        Err.Raise errorNumber, "ExportWorksheetPdfFromTempCopy", errorDescription
+    ElseIf Len(cleanupIssues) > 0 Then
+        If tempFolderRemains Then cleanupIssues = cleanupIssues & "一時データの残存場所: " & tempFolder
+        Err.Raise vbObjectError + 1124, "ExportWorksheetPdfFromTempCopy", _
+            "PDFは作成されましたが、後処理を完了できませんでした。" & vbCrLf & cleanupIssues
+    End If
+End Sub
+
+Private Function CreatePrivatePdfTempFolder(ByVal fso As Object) As String
+    If fso Is Nothing Then Err.Raise vbObjectError + 1130, , "一時フォルダ作成機能を利用できません。"
+
+    Dim localAppData As String
+    Dim baseFolder As String
+    Dim candidate As String
+    Dim createError As Long
+    Dim createDescription As String
+    Dim i As Long
+
+    localAppData = Trim$(Environ$("LOCALAPPDATA"))
+    If Len(localAppData) = 0 Or Not fso.FolderExists(localAppData) Then
+        Err.Raise vbObjectError + 1131, , "ユーザー専用のローカル一時領域を確認できません。"
+    End If
+
+    baseFolder = localAppData & Chr$(92) & "PdfExport"
+    If Not fso.FolderExists(baseFolder) Then fso.CreateFolder baseFolder
+    baseFolder = baseFolder & Chr$(92) & "Temp"
+    If Not fso.FolderExists(baseFolder) Then fso.CreateFolder baseFolder
+
+    For i = 1 To 20
+        candidate = baseFolder & Chr$(92) & "PdfExport_" & Format$(Now, "yyyymmdd_hhnnss") & "_" & fso.GetTempName
+        Err.Clear
+        On Error Resume Next
+        fso.CreateFolder candidate
+        createError = Err.Number
+        createDescription = Err.Description
+        Err.Clear
+        On Error GoTo 0
+
+        If createError = 0 And fso.FolderExists(candidate) Then
+            CreatePrivatePdfTempFolder = candidate
+            Exit Function
+        End If
+        If Not fso.FolderExists(candidate) Then
+            If createError <> 0 Then
+                Err.Raise createError, "CreatePrivatePdfTempFolder", createDescription
+            Else
+                Err.Raise vbObjectError + 1133, "CreatePrivatePdfTempFolder", "一時フォルダの作成結果を確認できません。"
+            End If
+        End If
+    Next i
+
+    Err.Raise vbObjectError + 1132, , "一意なPDF用一時フォルダを作成できませんでした。"
+End Function
+
+Private Function WorkbookCopyFileName(ByVal workbookName As String) As String
+    Dim dotPosition As Long
+    Dim extension As String
+
+    dotPosition = InStrRev(workbookName, ".")
+    If dotPosition > 0 Then extension = Mid$(workbookName, dotPosition)
+    If Len(extension) = 0 Then extension = ".xlsx"
+    WorkbookCopyFileName = "workbook_copy" & extension
+End Function
 
 '
 ' 土地調書転記 → 指定形式で出力（フォームから呼ばれる）
